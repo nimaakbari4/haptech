@@ -8,9 +8,99 @@
 #include <iostream>
 #include <map>
 #include <algorithm>
+#include <optional>
 
 SimulationContext SimulationManager::simContext;
 TrialContext SimulationManager::trialContext;
+
+namespace {
+std::mutex constraintMutex;
+std::vector<HapticConstraint> constraints;
+bool constraintsReleasing = false;
+bool constraintsFollowReaching = false;
+std::optional<cVector3d> constraintTaskOrigin;
+double constraintGain = 0.0;
+bool haveConstrainedForce = false;
+cVector3d constrainedForce(0, 0, 0);
+
+bool applyHapticConstraints(cGenericTool& tool, double dt, bool reachingReturn) {
+    std::lock_guard<std::mutex> lock(constraintMutex);
+    if (constraints.empty()) {
+        return false;
+    }
+
+    cVector3d reachingHome(0, 0, 0);
+    const bool active = !constraintsFollowReaching || NimaReachingTask::movementActive(
+        constraintTaskOrigin ? nullptr : &reachingHome);
+
+    constexpr double transitionSeconds = 0.15;
+    const double step = std::clamp(dt, 0.0, 0.005) / transitionSeconds;
+    if (reachingReturn || !std::isfinite(dt) || dt <= 0.0 || dt > 0.050) {
+        constraintGain = 0.0;
+    } else if (active && !constraintsReleasing) {
+        constraintGain = std::min(1.0, constraintGain + step);
+    } else {
+        constraintGain = std::max(0.0, constraintGain - step);
+    }
+
+    const double scale = tool.getWorkspaceScaleFactor();
+    if (constraintGain > 0.0 && std::isfinite(scale) && scale > 0.0) {
+        const auto cursor = tool.getDeviceLocalPos() / scale;
+        if (!std::isfinite(cursor.x()) || !std::isfinite(cursor.y()) || !std::isfinite(cursor.z())) {
+            return true;
+        }
+        if (!constraintTaskOrigin) {
+            if (!active || constraintsReleasing) {
+                return true;
+            }
+            constraintTaskOrigin = constraintsFollowReaching ? reachingHome : cursor;
+        }
+        const auto taskPosition = cursor - *constraintTaskOrigin;
+        cVector3d extra(0, 0, 0);
+        for (const auto& constraint : constraints) {
+            const auto force = constraint.forceAt({taskPosition.x(), taskPosition.y(), taskPosition.z()});
+            extra += cVector3d(force[0], force[1], force[2]);
+        }
+        const auto combined = tool.getDeviceLocalForce() + constraintGain * extra;
+        if (std::isfinite(combined.x()) && std::isfinite(combined.y()) && std::isfinite(combined.z())) {
+            tool.setDeviceLocalForce(combined);
+        }
+    }
+    return true;
+}
+
+void recordConstrainedForce(const cGenericTool& tool) {
+    std::lock_guard<std::mutex> lock(constraintMutex);
+    if (!constraints.empty()) {
+        constrainedForce = tool.getDeviceGlobalForce();
+        haveConstrainedForce = true;
+    }
+}
+}
+
+void SimulationManager::setHapticConstraints(std::vector<HapticConstraint> next, bool followReaching) {
+    std::lock_guard<std::mutex> lock(constraintMutex);
+    constraints.swap(next);
+    constraintsReleasing = false;
+    constraintsFollowReaching = followReaching;
+    constraintTaskOrigin.reset();
+    constraintGain = 0.0;
+    haveConstrainedForce = false;
+}
+
+void SimulationManager::releaseHapticConstraints() {
+    std::lock_guard<std::mutex> lock(constraintMutex);
+    constraintsReleasing = true;
+}
+
+bool SimulationManager::readConstrainedForce(cVector3d& force) {
+    std::lock_guard<std::mutex> lock(constraintMutex);
+    if (!haveConstrainedForce) {
+        return false;
+    }
+    force = constrainedForce;
+    return true;
+}
 
 bool SimulationManager::run() {
     //--------------------------------------------------------------------------
@@ -286,6 +376,7 @@ void SimulationManager::checkEndConditions() {
 // SIMULATION MANIPULATION //
 
 bool SimulationManager::reset() {
+    setHapticConstraints({});
     NimaReachingTask::clear();
     if (!simContext.simulationRunning) {
         std::cout << "[ERROR] Simulation is not running." << std::endl;
@@ -893,10 +984,15 @@ void SimulationManager::updateHaptics(void) {
         
         // compute interaction forces
         simContext.tool->computeInteractionForces();
-        if (NimaReachingTask::returning()) {
+        const bool reachingReturn = NimaReachingTask::returning();
+        if (reachingReturn) {
             simContext.tool->setDeviceGlobalForce(cVector3d(0,0,0));
         }
+        const bool constrained = applyHapticConstraints(*simContext.tool, deltaTime, reachingReturn);
         NimaReachingTask::applyHaptics(deltaTime);
+        if (constrained) {
+            recordConstrainedForce(*simContext.tool);
+        }
 
         // Log force after first few computations
         if (cyclesSinceEnabled > 0 && cyclesSinceEnabled <= 3) {

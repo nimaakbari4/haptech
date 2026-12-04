@@ -12,6 +12,8 @@ public:
  static bool successful();
  static bool returning();
  static bool shouldRecord();
+ // Reports a movement phase and optionally copies its start position in physical metres.
+ static bool movementActive(chai3d::cVector3d* home = nullptr);
  static std::string text();
  static std::vector<std::string> takeEvents();
  static std::string summary();

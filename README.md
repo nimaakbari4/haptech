@@ -109,3 +109,41 @@ make bootstrap ARGS="--regen --no-build"
 - Eigen binder errors (e.g., `std::binder1st/binder2nd` not found) when compiling with C++17: ensure the system Eigen is used (installed by bootstrap) and avoid picking up any vendored/ancient Eigen from submodules.
 - Protobuf header not found (e.g., `generated_message_table_driven.h`): your generated C++ stubs are out of sync with the installed Protobuf version. Regenerate with `make bootstrap ARGS="--regen --no-build"`.
 - Submodules out of sync or fetch failures: run `git submodule sync --recursive && git submodule update --init --recursive`.
+
+## Trial haptic constraints
+
+Add a `haptic_constraint` entry inside the experiment XML's top-level
+`<Objects>` element. The controller uses it as a force field and creates no
+scene geometry for it. For a +Y reach with a target centered 0.25 m from
+the start, this example places a wall at `y = 0.27 m`. It pushes toward
+negative Y after the handle crosses it.
+
+```xml
+<Object id="wall" type="haptic_constraint">
+  <Position x="0" y="0.27" z="0"/>
+  <Orientation x="0" y="-1" z="0"/>
+  <Parameters kind="wall" stiffness_n_m="200"/>
+</Object>
+```
+
+| `kind` | `Position` | `Orientation` |
+| --- | --- | --- |
+| `point` | Spring anchor | Use `0, 0, 0` |
+| `line` | Any point on the infinite line | Direction of the line |
+| `plane` | Any point on the infinite plane | Plane normal. Both sides pull toward the plane. |
+| `wall` | Any point on the infinite wall | Normal pointing into the free side. The spring acts only across the wall. |
+
+Use physical metres relative to the task start, with axes aligned to the
+device frame. For Nima reaching the origin is the same GREEN position used
+to place the target. Other trials capture the handle position on the first
+active haptic cycle after the start condition. The origin stays fixed for
+the trial. Orientation components are a vector.
+The server normalizes directions and normals. Stiffness defaults to
+`200 N/m` and applies after the force ramps in. Entries are opt-in per trial.
+Multiple entries contribute to the same force request.
+
+In Nima reaching trials, the constraints engage during the movement phases
+and yield to the automatic return. With force recording enabled, the
+`force_x`, `force_y`, and `force_z` columns include the configured constraint
+contribution in the HapTech force request before device processing. To try
+the wall above, select `nima_reaching_free_wall.xml` in the Python client.

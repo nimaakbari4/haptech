@@ -108,6 +108,17 @@ bool NimaReachingTask::shouldRecord() {
     const auto phase = task->logic.state().phase;
     return phase == Phase::Go || phase == Phase::Reach || phase == Phase::Hold;
 }
+bool NimaReachingTask::movementActive(chai3d::cVector3d* home) {
+    std::lock_guard<std::mutex> lock(taskMutex);
+    if (!task) return false;
+    const auto& state = task->logic.state();
+    const bool moving = state.phase == Phase::Go || state.phase == Phase::Reach ||
+                        state.phase == Phase::Hold;
+    if (moving && home) {
+        home->set(state.home[0], state.home[1], state.home[2]);
+    }
+    return moving;
+}
 std::string NimaReachingTask::text(){std::lock_guard<std::mutex> lock(taskMutex);if(!task)return "";auto s=task->logic.state();std::ostringstream out;
  out<<"Reach "<<s.trial<<'/'<<task->config.repetitions<<" | ";
  switch(s.phase){

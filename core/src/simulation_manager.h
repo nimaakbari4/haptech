@@ -5,6 +5,8 @@
 #define HAPTICS_LOOP_FREQUENCY 1000 // Hz
 
 #include "chai3d.h"
+#include "haptic_constraint.h"
+#include <vector>
 #include "trial_conditions/trial_condition.h"
 #include "objects/custom_object_interface.h"
 #include <GLFW/glfw3.h>
@@ -144,6 +146,10 @@ public:
     static void checkTrialConditions();
     static void checkStartConditions();
     static void checkEndConditions();
+
+    static void setHapticConstraints(std::vector<HapticConstraint> constraints, bool followReaching = false);
+    static void releaseHapticConstraints();
+    static bool readConstrainedForce(cVector3d& force);
 
     // SCENE SETTINGS
     static bool reset();

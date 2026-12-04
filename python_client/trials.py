@@ -59,6 +59,7 @@ def run_trial(config_file_path, trial_subject, trial_id):
     # Get data collection config for use throughout
     device_cfg = config.data_collection.device if config.data_collection else None
     objects_cfg = config.data_collection.objects if config.data_collection else None
+    scene_object_ids = sorted(obj.id for obj in config.objects if obj.type != "haptic_constraint")
     
     # Only create output files if not in test mode
     output_filestream = None
@@ -100,11 +101,8 @@ def run_trial(config_file_path, trial_subject, trial_id):
             header_fields.extend(["device_quat_x", "device_quat_y", "device_quat_z", "device_quat_w"])
         
         # Add object data headers if configured
-        if objects_cfg and config.objects:
-            # Sort object IDs for consistent ordering
-            object_ids = sorted([obj.id for obj in config.objects])
-            
-            for obj_id in object_ids:
+        if objects_cfg:
+            for obj_id in scene_object_ids:
                 if objects_cfg.position:
                     header_fields.extend([f"{obj_id}_pos_x", f"{obj_id}_pos_y", f"{obj_id}_pos_z"])
                 if objects_cfg.orientation:
@@ -139,7 +137,7 @@ def run_trial(config_file_path, trial_subject, trial_id):
         
         # Store object IDs for consistent CSV column ordering
         if objects_cfg and config.objects:
-            metadata["object_ids"] = sorted([obj.id for obj in config.objects])
+            metadata["object_ids"] = scene_object_ids
 
         print("Starting trial...\n")
         util.run_trial(
@@ -156,6 +154,8 @@ def run_trial(config_file_path, trial_subject, trial_id):
 
         metadata["ended_at"] = datetime.datetime.now()
         metadata["configuration"] = asdict(config)
+        if len(scene_object_ids) != len(config.objects):
+            metadata["force_definition"] = "HapTech force request including haptic constraints, before device processing"
 
         # Only write metadata file if not in test mode
         if not config.test:
