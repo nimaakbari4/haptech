@@ -6,6 +6,13 @@ import franka_trial_pb2 as pb2
 import franka_trial_pb2_grpc as pb2_grpc
 
 # Start a trial and stream back data/status updates
+CUP_BALL_CSV_FIELDS = (
+    "time_s", "dt_s", "cup_y_m", "cup_velocity_y_m_s", "cup_acceleration_y_m_s2",
+    "angle_rad", "angular_velocity_rad_s", "ideal_force_y_n", "command_force_y_n",
+    "force_limited", "slew_limited",
+)
+
+
 def run_trial(stub: pb2_grpc.FrankaTrialServiceStub, trial_id: str, output_csv_stream, 
               objects=None, start_conditions=None, end_conditions=None, scene_settings=None, 
               data_collection=None, metadata={}):
@@ -235,6 +242,10 @@ def handle_status_update(status, metadata):
 
 # Handle a TrialDataPoint
 def handle_data_point(data, output_csv_stream, metadata, data_collection=None):
+    cup_ball_trial = metadata.get("cup_ball_trial")
+    if cup_ball_trial and not data.HasField("cupBall"):
+        return
+
     timestamp = data.timestamp
     
     # Default to collecting all data if no config specified
@@ -379,6 +390,10 @@ def handle_data_point(data, output_csv_stream, metadata, data_collection=None):
                         row += [contact.penetrationDepth if hasattr(contact, 'penetrationDepth') else ""]
                     else:
                         row += [""]
+
+        if cup_ball_trial:
+            row.extend(getattr(data.cupBall, field) for field in CUP_BALL_CSV_FIELDS)
+            metadata["cup_ball_samples"] = metadata.get("cup_ball_samples", 0) + 1
 
         writer.writerow(row)
 

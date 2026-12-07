@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<TrialConfig>
+  <Test>false</Test>
+  <StartConditions>
+    <Condition name="time" success="true" priority="1">
+      <Parameters duration_seconds="0.0"/>
+    </Condition>
+  </StartConditions>
+  <EndConditions>
+    <Condition name="time" success="true" priority="1">
+      <Parameters duration_seconds="12.0"/>
+    </Condition>
+  </EndConditions>
+  <DataCollection>
+    <Device>
+      <Position enabled="true"/>
+      <Velocity enabled="true"/>
+      <AngularVelocity enabled="true"/>
+      <Orientation enabled="true"/>
+      <ProxyPosition enabled="false"/>
+      <Force enabled="true"/>
+    </Device>
+  </DataCollection>
+  <SceneSettings>
+    <BackgroundColor r="18" g="28" b="44"/>
+    <Camera>
+      <Position x="2.4" y="0.0" z="-0.24"/>
+      <LookAt x="0.0" y="0.0" z="-0.24"/>
+      <Up x="0.0" y="0.0" z="1.0"/>
+    </Camera>
+    <TextOverlay>
+      <Text>Hold still, move left and right, then hold still again.</Text>
+      <X>20</X>
+      <Y>40</Y>
+      <FontSize>22</FontSize>
+      <Color r="230" g="235" b="245"/>
+    </TextOverlay>
+  </SceneSettings>
+  <Objects>
+    <Object id="cup_ball" type="cup_ball">
+      <Position x="0" y="0" z="0"/>
+      <Orientation x="0" y="0" z="0"/>
+      <Color r="0.20" g="0.69" b="0.86"/>
+      <Parameters length_m="0.20" ball_mass_kg="0.20" cup_mass_kg="0.10"
+                  angular_damping_s_inv="0.5" acceleration_filter_s="0.025"
+                  feedback_gain="0.0" force_cap_n="3.0" slew_n_s="20.0"/>
+    </Object>
+  </Objects>
+</TrialConfig>

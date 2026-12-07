@@ -9,6 +9,7 @@
 #include <memory>
 #include <sstream>
 #include <iomanip>
+#include <iostream>
 #include <algorithm>
 namespace {
 using namespace nima_reaching;
@@ -35,11 +36,21 @@ void placeScene(){
  auto& sim=SimulationManager::simContext;const auto& s=task->logic.state();double scale=task->scale;
  chai3d::cVector3d home(s.home[0]*scale,s.home[1]*scale,s.home[2]*scale);
  chai3d::cVector3d target=home;target.y(target.y()+task->config.sign*task->config.distance*scale);
+ bool cupBallScene = false;
  {std::lock_guard<std::mutex> lock(sim.objectMapMutex);
+  cupBallScene = sim.objectMap.count("cup_ball") != 0;
   auto green=sim.objectMap.find("nima_home"),red=sim.objectMap.find("nima_target");
   if(green==sim.objectMap.end()||red==sim.objectMap.end())throw std::runtime_error("Missing nima_home or nima_target object");
   green->second->setLocalPos(home);green->second->setHapticEnabled(false);
   red->second->setLocalPos(target);red->second->m_material->setStiffness(task->config.target_k/scale);
+  if (cupBallScene) {
+   green->second->m_material->m_emission.set(0.0, 0.45, 0.08);
+   red->second->m_material->m_emission.set(0.55, 0.06, 0.03);
+  }
+  if (task->config.has_wall()) {
+   auto& wall = sim.objectMap.at("nima_wall");
+   wall->setLocalPos(home.x(), home.y() + (task->config.wall_y_m + 0.005) * scale, home.z());
+  }
  }
  std::map<std::string,std::string> lineParams{{"point_a_x","0"},{"point_a_y","0"},{"point_a_z","0"},
   {"point_b_x","0"},{"point_b_y",std::to_string(task->config.sign*task->config.distance*scale)},
@@ -48,7 +59,10 @@ void placeScene(){
   throw std::runtime_error("Could not add reaching path display");
  {std::lock_guard<std::mutex> objects(sim.objectMapMutex);sim.objectMap.at("nima_path")->setHapticEnabled(false);}
  auto center=(home+target)*.5;
- SimulationManager::setCamera(center.x()+1.5,center.y(),center.z(),center.x(),center.y(),center.z(),0,0,1);
+ const double cameraDistance = cupBallScene ? 1.65 : 1.5;
+ const double cameraHeight = center.z() + (cupBallScene ? 0.10 : 0.0);
+ SimulationManager::setCamera(center.x()+cameraDistance,center.y(),cameraHeight,
+                              center.x(),center.y(),cameraHeight,0,0,1);
  task->sceneReady=true;
 }
 }
@@ -64,11 +78,21 @@ void NimaReachingTask::configure(const std::map<std::string,std::string>& params
      throw std::runtime_error("free_reach must be 0 or 1");
  }
  c.free_reach = (free_reach == 1.0);
+ double finish_at_line_end = 0.0;
+ get("finish_at_line_end", finish_at_line_end);
+ if (finish_at_line_end != 0.0 && finish_at_line_end != 1.0) {
+  throw std::runtime_error("finish_at_line_end must be 0 or 1");
+ }
+ c.finish_at_line_end = (finish_at_line_end == 1.0);
  get("distance_m",c.distance);get("min_time_s",c.min_time);get("max_time_s",c.max_time);get("onset_m_s",c.onset_speed);get("onset_confirm_s",c.onset_confirm);
  get("target_hold_s",c.hold);get("feedback_s",c.feedback);get("return_speed_factor",c.return_speed);get("channel_k_n_m",c.channel_k);
  c.depth_k = c.channel_k;
  get("depth_k_n_m", c.depth_k);
- get("channel_b_ns_m",c.channel_b);get("max_force_n",c.max_force);get("force_slew_n_s",c.force_slew);get("target_k_n_m",c.target_k);c.validate();
+ get("channel_b_ns_m",c.channel_b);get("force_slew_n_s",c.force_slew);get("target_k_n_m",c.target_k);
+ get("wall_y_m", c.wall_y_m);
+ get("wall_k_n_m", c.wall_k_n_m);
+ get("wall_b_ns_m", c.wall_b_ns_m);
+ c.validate();
  auto& sim=SimulationManager::simContext;
  auto device=std::dynamic_pointer_cast<chai3d::cFrankaDevice>(sim.hapticDevice);
  if(!device||!device->nimaControlAlive())throw std::runtime_error("Nima reaching needs the running Franka device, not a blank/mouse device");
@@ -79,10 +103,30 @@ void NimaReachingTask::configure(const std::map<std::string,std::string>& params
   // Scale the dedicated task box meshes once; other experiments retain their existing scale.
   green->second->scale(scale);red->second->scale(scale);
   green->second->setHapticEnabled(false);
+  if (sim.objectMap.count("cup_ball") != 0) {
+   red->second->setHapticEnabled(false);
+  }
+  if (c.finish_at_line_end) {
+   // Keep the reference positions for CSV conversion, with no rendered markers.
+   green->second->setShowEnabled(false);
+   red->second->setShowEnabled(false);
+   red->second->setHapticEnabled(false);
+  }
   red->second->m_material->setStiffness(c.target_k/scale);
+  if (c.has_wall()) {
+   auto wall = sim.objectMap.find("nima_wall");
+   if (wall == sim.objectMap.end()) throw std::runtime_error("Wall trial requires nima_wall visual");
+   wall->second->scale(scale);
+   wall->second->setHapticEnabled(false);
+   red->second->setHapticEnabled(false);
+  }
  }
  std::lock_guard<std::mutex> lock(taskMutex);if(task)throw std::runtime_error("A Nima task is already active");
  task=std::make_unique<ActiveTask>(c,device,scale);
+ if (c.has_wall()) {
+  std::cout << "[WALL] y=" << c.wall_y_m << " m, K=" << c.wall_k_n_m
+            << " N/m, B=" << c.wall_b_ns_m << " N s/m" << std::endl;
+ }
 }
 bool NimaReachingTask::evaluate(){
  std::lock_guard<std::mutex> lock(taskMutex);if(!task)return true;
@@ -108,15 +152,31 @@ bool NimaReachingTask::shouldRecord() {
     const auto phase = task->logic.state().phase;
     return phase == Phase::Go || phase == Phase::Reach || phase == Phase::Hold;
 }
+bool NimaReachingTask::movementActive(chai3d::cVector3d* home) {
+    std::lock_guard<std::mutex> lock(taskMutex);
+    if (!task) return false;
+    const auto& state = task->logic.state();
+    const bool moving = state.phase == Phase::Go || state.phase == Phase::Reach ||
+                        state.phase == Phase::Hold;
+    if (moving && home) {
+        home->set(state.home[0], state.home[1], state.home[2]);
+    }
+    return moving;
+}
 std::string NimaReachingTask::text(){std::lock_guard<std::mutex> lock(taskMutex);if(!task)return "";auto s=task->logic.state();std::ostringstream out;
  out<<"Reach "<<s.trial<<'/'<<task->config.repetitions<<" | ";
  switch(s.phase){
- case Phase::InitialReturn:case Phase::Return:out<<"Returning to GREEN";break;
- case Phase::Settling:out<<"At GREEN - hold still";break;
+ case Phase::InitialReturn:case Phase::Return:out<<(task->config.finish_at_line_end?"Returning to start":"Returning to GREEN");break;
+ case Phase::Settling:out<<(task->config.finish_at_line_end?"At start - hold still":"At GREEN - hold still");break;
  case Phase::Countdown:out<<"Hold still: "<<s.count;break;
- case Phase::Go:case Phase::Reach:out<<"GO - RED ("<<int(task->config.min_time*1000)<<"-"<<int(task->config.max_time*1000)<<" ms)";break;
+ case Phase::Go:case Phase::Reach:
+  if (task->config.finish_at_line_end) out << "GO - move to the right end";
+  else if (task->config.has_wall()) out << "GO - push into the blue wall, then move to RED to save";
+  else out<<"GO - RED ("<<int(task->config.min_time*1000)<<"-"<<int(task->config.max_time*1000)<<" ms)";
+  break;
  case Phase::Hold:out<<"Hold at RED";break;
  case Phase::Feedback:
+  if (task->config.has_wall()) { out << "Wall trial complete"; break; }
   if(std::string(s.result)=="good")out<<"GOOD TIMING";
   else if(std::string(s.result)=="too_fast")out<<"TOO FAST";
   else if(std::string(s.result)=="too_slow")out<<"TOO SLOW";
@@ -124,7 +184,10 @@ std::string NimaReachingTask::text(){std::lock_guard<std::mutex> lock(taskMutex)
   if(s.movement>=0)out<<" - "<<int(std::round(s.movement*1000))<<" ms";
   break;
  case Phase::ReturnWait:out<<"Returning next - let your hand settle";break;
- case Phase::Done:out<<"Finished - robot back at GREEN";break;
+ case Phase::Done:
+  if (task->config.finish_at_line_end) out << "Trial complete";
+  else out << (task->config.has_wall() ? "Wall trial finished" : "Finished - robot back at GREEN");
+  break;
  case Phase::Fault:case Phase::Cancelled:out<<"STOPPED: "<<s.result;break;
  }
  return out.str();
@@ -152,8 +215,16 @@ void NimaReachingTask::applyHaptics(double dt){
  if (s.phase == Phase::Countdown) {
      guide.y(-50 * d.y() - 5 * v.y());
  }
- auto force=sim.tool->getDeviceGlobalForce()+guide;
- if(force.length()>task->config.max_force)force=force*(task->config.max_force/force.length());
+ if (task->config.has_wall() && (s.phase == Phase::Go || s.phase == Phase::Reach)) {
+     guide.y(task->config.wall_force_y(d.y(), v.y()));
+ }
+ auto force = task->config.has_wall() ? guide : sim.tool->getDeviceGlobalForce() + guide;
+ if (!std::isfinite(force.length())) {
+  task->previousForce.zero();
+  sim.tool->setDeviceGlobalForce(task->previousForce);
+  task->logic.fault("invalid_force_command");
+  return;
+ }
  auto delta=force-task->previousForce;double step=task->config.force_slew*std::clamp(dt,0.0,.005);
  if(delta.length()>step&&delta.length()>0)delta=delta*(step/delta.length());
  force=task->previousForce+delta;task->previousForce=force;sim.tool->setDeviceGlobalForce(force);

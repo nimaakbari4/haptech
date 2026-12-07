@@ -1,4 +1,5 @@
 #include "extensions_registry.h"
+#include "objects/cup_ball_object.h"
 #include "nima_reaching_task.h"
 #include <iostream>
 
@@ -21,6 +22,10 @@ void ExtensionsRegistry::registerAllExtensions() {
         return std::make_unique<CupObject>();
     });
     
+    registerCustomObject("cup_ball", [] {
+        return std::make_unique<CupBallObject>();
+    });
+
     // Register built-in objects as custom objects
     registerCustomObject("sphere", []() -> std::unique_ptr<CustomObjectInterface> {
         return std::make_unique<SphereObject>();

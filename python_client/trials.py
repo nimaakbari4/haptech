@@ -43,6 +43,27 @@ def run_trial(config_file_path, trial_subject, trial_id):
 
     config = xml_parser(f"{config_path}/{config_file_path}")
 
+    from math import isfinite
+
+    for condition in config.end_conditions.conditions:
+        if condition.name != "nima_reaching":
+            continue
+        for parameter in condition.parameters:
+            if parameter.key != "wall_k_n_m":
+                continue
+            while True:
+                entry = input(
+                    f"Wall stiffness K in N/m [{parameter.value}]: "
+                ).strip()
+                try:
+                    value = float(entry or parameter.value)
+                    if isfinite(value) and value > 0:
+                        parameter.value = str(value)
+                        break
+                except ValueError:
+                    pass
+                print("Enter a finite stiffness greater than zero.")
+
     if not config.test:
         # Setup per-trial logging (console + file)
         fh = logging.FileHandler(f"{trial_id}.log", mode='w')
@@ -53,12 +74,42 @@ def run_trial(config_file_path, trial_subject, trial_id):
         logger.addHandler(fh)
         logger.addHandler(ch)
 
+    cup_ball_trial = any(obj.type == "cup_ball" for obj in config.objects)
+    if cup_ball_trial and "cupBall" not in util.pb2.TrialDataPoint.DESCRIPTOR.fields_by_name:
+        print("[ERROR] Regenerate the Python protobuf stubs before running cup_ball_pilot.xml.")
+        return False
+
     end_conditions = config.end_conditions.conditions
+
+    from math import isfinite
+    from parser import ObjectParameter
+
+    for condition in end_conditions:
+        params = {param.key: param for param in condition.parameters}
+        if condition.name != "nima_reaching" or "wall_k_n_m" not in params:
+            continue
+        damping = params.get("wall_b_ns_m")
+        if damping is None:
+            damping = ObjectParameter(key="wall_b_ns_m", value="0")
+            condition.parameters.append(damping)
+
+        while True:
+            answer = input(f"Wall damping B (N s/m) [{damping.value}]: ").strip()
+            try:
+                value = float(answer or damping.value)
+            except ValueError:
+                pass
+            else:
+                if isfinite(value) and value >= 0:
+                    damping.value = str(value)
+                    break
+            print("Enter a finite, nonnegative damping value.")
     start_conditions = config.start_conditions.conditions
     
     # Get data collection config for use throughout
     device_cfg = config.data_collection.device if config.data_collection else None
     objects_cfg = config.data_collection.objects if config.data_collection else None
+    scene_object_ids = sorted(obj.id for obj in config.objects if obj.type != "haptic_constraint")
     
     # Only create output files if not in test mode
     output_filestream = None
@@ -100,11 +151,8 @@ def run_trial(config_file_path, trial_subject, trial_id):
             header_fields.extend(["device_quat_x", "device_quat_y", "device_quat_z", "device_quat_w"])
         
         # Add object data headers if configured
-        if objects_cfg and config.objects:
-            # Sort object IDs for consistent ordering
-            object_ids = sorted([obj.id for obj in config.objects])
-            
-            for obj_id in object_ids:
+        if objects_cfg:
+            for obj_id in scene_object_ids:
                 if objects_cfg.position:
                     header_fields.extend([f"{obj_id}_pos_x", f"{obj_id}_pos_y", f"{obj_id}_pos_z"])
                 if objects_cfg.orientation:
@@ -118,6 +166,8 @@ def run_trial(config_file_path, trial_subject, trial_id):
                 if objects_cfg.penetration_depth:
                     header_fields.append(f"{obj_id}_penetration_depth")
         
+        if cup_ball_trial:
+            header_fields.extend(f"cup_ball_{field}" for field in util.CUP_BALL_CSV_FIELDS)
         output_filestream.write(",".join(header_fields) + "\n")
 
     try:
@@ -137,9 +187,17 @@ def run_trial(config_file_path, trial_subject, trial_id):
             "started_at": datetime.datetime.now(),
         }
         
+        if cup_ball_trial:
+            metadata["cup_ball_trial"] = True
+            metadata["cup_ball_samples"] = 0
+            metadata["cup_ball_force_definition"] = (
+                "Ideal cart-pendulum reaction along device Y, pre-device HapTech command, "
+                "and uncorrected Franka external force estimate"
+            )
+
         # Store object IDs for consistent CSV column ordering
         if objects_cfg and config.objects:
-            metadata["object_ids"] = sorted([obj.id for obj in config.objects])
+            metadata["object_ids"] = scene_object_ids
 
         print("Starting trial...\n")
         util.run_trial(
@@ -156,6 +214,8 @@ def run_trial(config_file_path, trial_subject, trial_id):
 
         metadata["ended_at"] = datetime.datetime.now()
         metadata["configuration"] = asdict(config)
+        if len(scene_object_ids) != len(config.objects):
+            metadata["force_definition"] = "HapTech force request including haptic constraints, before device processing"
 
         # Only write metadata file if not in test mode
         if not config.test:
@@ -167,6 +227,15 @@ def run_trial(config_file_path, trial_subject, trial_id):
         else:
             print_trial_summary(metadata)
 
+        if cup_ball_trial:
+            completed = bool(metadata["cup_ball_samples"]) and any(
+                update["status"] == 2 for update in metadata.get("status_updates", [])
+            )
+            if completed:
+                logger.info("Trial '%s' completed successfully", trial_id)
+            else:
+                logger.error("Cup-and-ball trial did not complete with valid model samples")
+            return completed
         if metadata.get("nima_reaching_completed") is False:
             logger.error("Nima reaching session did not complete; inspect its events and robot error")
         else:
@@ -248,7 +317,30 @@ def add_reaching_results(csv_path, metadata):
                           if f"{field}_m" not in fields)
 
             with open(temporary_path, "w", newline="") as destination:
-                writer = csv.DictWriter(destination, fieldnames=fields)
+                export_fields = fields
+                if "cup_ball_time_s" in fields and "nima_home_pos_y" in fields:
+                    omit_prefixes = ("proxy_pos_", "cup_ball_pos_", "cup_ball_quat_",
+                                     "nima_home_", "nima_target_")
+                    omit_columns = {
+                        "force_x", "force_y", "force_z",
+                        "cup_ball_time_s", "cup_ball_dt_s",
+                        "cup_ball_cup_y_m", "cup_ball_cup_velocity_y_m_s",
+                        "movement_time_ms", "completion_time_ms", "timing_result",
+                    }
+                    export_fields = [
+                        field for field in fields
+                        if field not in omit_columns and not field.startswith(omit_prefixes)
+                    ]
+                writer = csv.DictWriter(destination, fieldnames=export_fields,
+                                        extrasaction="ignore")
+                if "nima_wall_pos_y" in fields:
+                    reference_prefixes = ("nima_home_", "nima_target_", "nima_wall_")
+                    timing_columns = {"movement_time_ms", "completion_time_ms", "timing_result"}
+                    writer.fieldnames = [
+                        field for field in writer.fieldnames
+                        if field not in timing_columns and not field.startswith(reference_prefixes)
+                    ]
+                    writer.extrasaction = "ignore"
                 writer.writeheader()
                 first_csv_time = None
 

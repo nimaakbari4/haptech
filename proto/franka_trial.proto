@@ -92,6 +92,21 @@ message TrialDataPoint {
     string unitsLinear = 37;       // e.g., "m"
     string unitsForce = 38;        // e.g., "N"
     string unitsTime = 39;         // e.g., "s"
+    CupBallSample cupBall = 40;
+}
+
+message CupBallSample {
+    double time_s = 1;
+    double dt_s = 2;
+    double cup_y_m = 3;
+    double cup_velocity_y_m_s = 4;
+    double cup_acceleration_y_m_s2 = 5;
+    double angle_rad = 6;
+    double angular_velocity_rad_s = 7;
+    double ideal_force_y_n = 8;
+    double command_force_y_n = 9;
+    bool force_limited = 10;
+    bool slew_limited = 11;
 }
 
 // Utility data structures

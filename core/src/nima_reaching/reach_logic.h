@@ -10,15 +10,33 @@ inline Point difference(Point a,Point b){return {a[0]-b[0],a[1]-b[1],a[2]-b[2]};
 struct Config {
  int repetitions=3,sign=1;
  double distance=.25,min_time=.625,max_time=.775,onset_speed=.03,onset_confirm=.020;
- double hold=.2,feedback=1.5,return_speed=.1,channel_k=300,channel_b=12,max_force=8,force_slew=40,target_k=300;
+ double hold=.2,feedback=1.5,return_speed=.1,channel_k=300,channel_b=12,force_slew=40,target_k=300;
  double depth_k = 600.0;  // X-axis stiffness in N/m
  bool free_reach = false;
+ bool finish_at_line_end = false;
+ double wall_y_m = 0.0;
+ double wall_k_n_m = 0.0;
+ double wall_b_ns_m = 0.0;
+ bool has_wall() const { return wall_k_n_m > 0.0; }
+ double wall_force_y(double y_m, double velocity_y_m_s) const {
+  const double penetration_m = y_m - wall_y_m;
+  if (!has_wall() || penetration_m <= 0.0) return 0.0;
+  return -std::max(0.0, wall_k_n_m * penetration_m + wall_b_ns_m * velocity_y_m_s);
+ }
  void validate() const {
-  double v[]={distance,min_time,max_time,onset_speed,onset_confirm,hold,feedback,return_speed,channel_k,depth_k,channel_b,max_force,force_slew,target_k};
+  if (finish_at_line_end && (!free_reach || has_wall() || sign != 1)) {
+   throw std::runtime_error("Line-end completion requires a rightward free reach without a wall");
+  }
+  if (!std::isfinite(wall_y_m) || !std::isfinite(wall_k_n_m) || !std::isfinite(wall_b_ns_m) ||
+      wall_k_n_m < 0.0 || wall_b_ns_m < 0.0 || (!has_wall() && wall_b_ns_m != 0.0) ||
+      (has_wall() && (!free_reach || sign != -1 || wall_y_m <= 0.0 || wall_y_m >= 0.35))) {
+   throw std::runtime_error("Wall requires free reaching, a negative-side finish target, and a positive wall offset inside the task workspace");
+  }
+  double v[]={distance,min_time,max_time,onset_speed,onset_confirm,hold,feedback,return_speed,channel_k,depth_k,channel_b,force_slew,target_k};
   for(double x:v)if(!std::isfinite(x)||x<=0)throw std::runtime_error("Nima reaching parameters must be finite and positive");
   if(repetitions<1||repetitions>200||(sign!=1&&sign!=-1)||distance<.05||distance>.25||min_time>=max_time||max_time>=2||
     onset_speed>.1||onset_confirm>.1||hold>1||feedback>5||return_speed<.01||return_speed>.1||channel_k>1000||depth_k>1000||
-    channel_b>30||max_force>10||force_slew>50||target_k>1000)throw std::runtime_error("Nima reaching parameter out of range");
+    channel_b>30||force_slew>50||target_k>1000)throw std::runtime_error("Nima reaching parameter out of range");
  }
 };
 enum class Phase{InitialReturn,Settling,Countdown,Go,Reach,Hold,Feedback,ReturnWait,Return,Done,Fault,Cancelled};
@@ -55,6 +73,14 @@ public:
   auto d=difference(in.p,s_.home);s_.progress=c_.sign*d[1];s_.cross_track=std::abs(d[2]);
   if(s_.home_set&&length(d)>.350){fault("workspace_limit");return s_;}
   if(length(in.v)>1.5){fault("speed_limit");return s_;}
+  if(c_.finish_at_line_end && (s_.phase==Phase::Go || s_.phase==Phase::Reach)
+      && s_.progress>=c_.distance) {
+   s_.entry=s_.time;
+   if(s_.onset>=0) s_.movement=s_.entry-s_.onset;
+   s_.result="complete";
+   phase(s_.trial>=c_.repetitions ? Phase::Done : Phase::ReturnWait);
+   return s_;
+  }
   switch(s_.phase){
   case Phase::InitialReturn:case Phase::Return:
    if(!issued_){s_.request_return=true;issued_=true;}
@@ -84,7 +110,7 @@ public:
    // Wait indefinitely for confirmed participant movement after GO.
    break;
   case Phase::Reach:
-      if (inside()) {
+      if (!c_.finish_at_line_end && inside()) {
     s_.entry = s_.time;
     s_.movement = s_.entry - s_.onset;
     hold_from_ = -1;

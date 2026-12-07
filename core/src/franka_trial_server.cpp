@@ -2,13 +2,17 @@
 #include <Eigen/Geometry>
 #include "franka_trial_server.h"
 #include "nima_reaching_task.h"
+#include "objects/cup_ball_object.h"
+#include <algorithm>
 #include <atomic>
+#include <utility>
 #include <chrono>
 #include <mutex>
 #include "devices/CFrankaDevices.h"
 
 namespace {
 std::mutex serverMutex;
+std::mutex trialMutex;
 grpc::Server* activeServer = nullptr;
 std::atomic<bool> serverShutdownRequested{false};
 }
@@ -20,6 +24,10 @@ grpc::Status FrankaTrialServiceImpl::RunTrial(
     const TrialRequest* request,
     grpc::ServerWriter<TrialResponseStream>* writer
 ) {
+    std::unique_lock<std::mutex> trialLock(trialMutex, std::try_to_lock);
+    if (!trialLock.owns_lock()) {
+        return grpc::Status(grpc::StatusCode::RESOURCE_EXHAUSTED, "A trial is already active");
+    }
     try {
     if (serverShutdownRequested.load()) {
         return grpc::Status(grpc::StatusCode::UNAVAILABLE, "Server is shutting down");
@@ -27,6 +35,7 @@ grpc::Status FrankaTrialServiceImpl::RunTrial(
     TrialResponseStream statusMsg;
     TrialResponseStream dataPointMsg;
     bool clientCancelled = false;
+    const char* cupBallFailure = nullptr;
 
     std::cout << "[SERVER] simContext address: " << &SimulationManager::simContext << std::endl;
 
@@ -167,6 +176,7 @@ grpc::Status FrankaTrialServiceImpl::RunTrial(
         std::cout << "[INFO] Added " << request->scenesettings().textoverlays_size() << " text overlay(s)" << std::endl;
     }
 
+    std::vector<HapticConstraint> hapticConstraints;
     // Add objects from the request configuration
     for (const auto& obj : request->objects()) {
         std::map<std::string, std::string> params;
@@ -175,6 +185,33 @@ grpc::Status FrankaTrialServiceImpl::RunTrial(
             params[param.key()] = param.value();
         }
         
+        if (obj.type() == "haptic_constraint") {
+            try {
+                if (!obj.has_position() || !obj.has_orientation()) {
+                    throw std::invalid_argument("expected Position and Orientation");
+                }
+                double stiffness = HapticConstraint::defaultStiffness;
+                if (const auto it = params.find("stiffness_n_m"); it != params.end()) {
+                    std::size_t consumed = 0;
+                    stiffness = std::stod(it->second, &consumed);
+                    if (consumed != it->second.size()) {
+                        throw std::invalid_argument("invalid stiffness_n_m");
+                    }
+                }
+                const auto& p = obj.position();
+                const auto& axis = obj.orientation();
+                hapticConstraints.emplace_back(params["kind"], HapticConstraint::Vector{p.x(), p.y(), p.z()},
+                    HapticConstraint::Vector{axis.x(), axis.y(), axis.z()}, stiffness);
+            } catch (const std::exception& error) {
+                auto* status = statusMsg.mutable_statusupdate();
+                status->set_status(TrialStatus::ERROR);
+                status->set_message("Invalid haptic constraint '" + obj.id() + "': " + error.what());
+                writer->Write(statusMsg);
+                return grpc::Status::OK;
+            }
+            continue;
+        }
+
         // Handle cursor configuration objects specially
         // bool isCursor = (obj.type() == "cursor") || (params.find("as_cursor") != params.end() && (params["as_cursor"] == "true" || params["as_cursor"] == "1"));
         // if (isCursor) {
@@ -347,6 +384,12 @@ grpc::Status FrankaTrialServiceImpl::RunTrial(
     cVector3d retrievedExternalForce;
     cVector3d retrievedDevicePos;
     bool updatedTrialStart = false;
+    struct ConstraintCleanup {
+        bool installed = false;
+        ~ConstraintCleanup() {
+            if (installed) SimulationManager::setHapticConstraints({});
+        }
+    } constraintCleanup;
     cVector3d retrievedDeviceVel;
     cVector3d retrievedDeviceAngVel;
     cMatrix3d retrievedDeviceRot;
@@ -385,10 +428,19 @@ grpc::Status FrankaTrialServiceImpl::RunTrial(
                 break;
             }
             updatedTrialStart = true;
+            if (!hapticConstraints.empty()) {
+                constraintCleanup.installed = true;
+                const auto& endConditions = request->endconditions();
+                const bool followReaching = std::any_of(endConditions.begin(), endConditions.end(),
+                    [](const auto& condition) { return condition.name() == "nima_reaching"; });
+                SimulationManager::setHapticConstraints(std::move(hapticConstraints), followReaching);
+            }
             SimulationManager::trialContext.startTime = SimulationManager::trialContext.time;
+            CupBallObject::setRunning(true);
         }
 
-        if (clientCancelled ||
+        cupBallFailure = CupBallObject::failureReason();
+        if (clientCancelled || cupBallFailure ||
             (SimulationManager::trialContext.startConditionMet != nullptr &&
              SimulationManager::trialContext.endConditionMet != nullptr)) {
             break;
@@ -402,7 +454,8 @@ grpc::Status FrankaTrialServiceImpl::RunTrial(
         retrievedDeviceAngVel = SimulationManager::simContext.tool->getDeviceGlobalAngVel();
         retrievedDeviceRot = SimulationManager::simContext.tool->getDeviceGlobalRot();
 
-        if (NimaReachingTask::active()) {
+        const bool nimaReachingActive = NimaReachingTask::active();
+if (nimaReachingActive) {
                         if (!NimaReachingTask::readData(
                     retrievedDevicePos, retrievedDeviceVel,
                     retrievedComputedForce, &retrievedExternalForce, &retrievedDeviceAngVel)) {
@@ -413,11 +466,40 @@ grpc::Status FrankaTrialServiceImpl::RunTrial(
                 retrievedProxyPos / SimulationManager::simContext.tool->getWorkspaceScaleFactor();
         }
 
+        CupBallObject::Sample cupBall;
+        const bool hasCupBall = CupBallObject::readSample(cupBall);
+        if (hasCupBall) {
+            retrievedDevicePos = cupBall.position;
+            retrievedDeviceVel = cupBall.velocity;
+            retrievedDeviceAngVel = cupBall.angular_velocity;
+            retrievedComputedForce = cVector3d(0, cupBall.command_n, 0);
+            retrievedExternalForce = cupBall.external_force;
+            // The reaching-task branch already converted the proxy to metres.
+            if (!nimaReachingActive) {
+                retrievedProxyPos = retrievedProxyPos /
+                    SimulationManager::simContext.tool->getWorkspaceScaleFactor();
+            }
+        }
+
         // Clear the previous data point to prevent accumulation
         dataPointMsg.Clear();
         TrialDataPoint* dataPoint = dataPointMsg.mutable_datapoint();
 
         dataPoint->set_timestamp(SimulationManager::trialContext.time);
+        if (hasCupBall) {
+            auto* sample = dataPoint->mutable_cupball();
+            sample->set_time_s(cupBall.time_s);
+            sample->set_dt_s(cupBall.dt_s);
+            sample->set_cup_y_m(cupBall.position.y());
+            sample->set_cup_velocity_y_m_s(cupBall.velocity.y());
+            sample->set_cup_acceleration_y_m_s2(cupBall.acceleration_m_s2);
+            sample->set_angle_rad(cupBall.ball.angle_rad);
+            sample->set_angular_velocity_rad_s(cupBall.ball.angular_velocity_rad_s);
+            sample->set_ideal_force_y_n(cupBall.ideal_force_n);
+            sample->set_command_force_y_n(cupBall.command_n);
+            sample->set_force_limited(cupBall.force_limited);
+            sample->set_slew_limited(cupBall.slew_limited);
+        }
 
         Vector3* devicePos = dataPoint->mutable_deviceposition();
         devicePos->set_x(retrievedDevicePos.x());
@@ -430,10 +512,13 @@ grpc::Status FrankaTrialServiceImpl::RunTrial(
         proxyPos->set_z(retrievedProxyPos.z());
 
         Vector3* force = dataPoint->mutable_force();
+        if (constraintCleanup.installed) {
+            SimulationManager::readConstrainedForce(retrievedComputedForce);
+        }
         force->set_x(retrievedComputedForce.x());
         force->set_y(retrievedComputedForce.y());
         force->set_z(retrievedComputedForce.z());
-        bool hasExternalForce = NimaReachingTask::active();
+        bool hasExternalForce = hasCupBall || NimaReachingTask::active();
         if (!hasExternalForce) {
             auto frankaDevice = std::dynamic_pointer_cast<chai3d::cFrankaDevice>(
                 SimulationManager::simContext.hapticDevice);
@@ -586,6 +671,8 @@ grpc::Status FrankaTrialServiceImpl::RunTrial(
         cSleepMs(1000 / DATA_POLL_FREQUENCY);
     }
 
+    CupBallObject::setRunning(false);
+    cupBallFailure = CupBallObject::failureReason();
     // Shutdown owns the remaining teardown; do not reset or mutate the scene.
     if (serverShutdownRequested.load()) {
         SimulationManager::trialContext.trialRunning = false;
@@ -594,6 +681,7 @@ grpc::Status FrankaTrialServiceImpl::RunTrial(
 
     if(clientCancelled)NimaReachingTask::cancel();
     // stop trial
+    if (constraintCleanup.installed) SimulationManager::releaseHapticConstraints();
     SimulationManager::trialContext.trialRunning = false;
     std::cout << "[TEARDOWN] Trial stopping, beginning force teardown sequence" << std::endl;
     
@@ -651,7 +739,12 @@ grpc::Status FrankaTrialServiceImpl::RunTrial(
         return grpc::Status(grpc::StatusCode::CANCELLED, "Client disconnected");
     }
 
-    if (SimulationManager::trialContext.endConditionMet != nullptr) {
+    if (cupBallFailure) {
+        status->set_status(TrialStatus::ERROR);
+        status->set_message(std::string("Cup-and-ball stopped: ") + cupBallFailure);
+        std::cerr << "[CUP AND BALL] " << cupBallFailure << std::endl;
+        writer->Write(statusMsg);
+    } else if (SimulationManager::trialContext.endConditionMet != nullptr) {
         std::cout << "[TRIAL] End condition met: " << SimulationManager::trialContext.endConditionMet->getMessage() << std::endl;
 
         status->set_status(NimaReachingTask::active() && !NimaReachingTask::successful() ? TrialStatus::ERROR : TrialStatus::COMPLETED);
@@ -674,6 +767,7 @@ grpc::Status FrankaTrialServiceImpl::RunTrial(
     SimulationManager::simContext.hapticsEnabled = true;
     return grpc::Status::OK;
     } catch (const std::exception& ex) {
+        CupBallObject::setRunning(false);
         TrialResponseStream statusMsg;
         TrialStatusUpdate* status = statusMsg.mutable_statusupdate();
         status->set_status(TrialStatus::ERROR);
@@ -683,6 +777,7 @@ grpc::Status FrankaTrialServiceImpl::RunTrial(
         NimaReachingTask::cancel();
         return grpc::Status(grpc::StatusCode::UNKNOWN, "Unexpected error in RPC handling");
     } catch (...) {
+        CupBallObject::setRunning(false);
         TrialResponseStream statusMsg;
         TrialStatusUpdate* status = statusMsg.mutable_statusupdate();
         status->set_status(TrialStatus::ERROR);
